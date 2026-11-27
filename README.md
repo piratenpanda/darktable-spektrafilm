@@ -58,7 +58,9 @@ table and a beta — it renders differently from `hanatos2025`, not better.
 Older packs are kept rather than deleted, and this is load-bearing rather than
 tidiness. When darktable opens an edit whose recorded table is not installed, it
 offers to fetch precisely that pack from here; dropping the entry turns that
-offer into "no pack with that spectral table is published".
+offer into "no pack with that spectral table is published". Being listed in the
+manifest is also what makes a pack usable at all on a fresh install — see
+[published packs](#published-packs).
 
 One caveat worth stating plainly: the recorded hash pins the *data*, not the
 module code. darktable's own rendering changes between releases, so fetching
@@ -95,20 +97,45 @@ setup. Not the config directory, and not the cache: a pack cannot be rebuilt
 from anything on the machine, so clearing the cache would leave every edit made
 against an older spectral table unreproducible until it was fetched again.
 
+A downloaded pack is only used if it is *published* — see below. The
+hand-installed directory is not subject to that.
+
 If neither carries the table the current edit recorded, the module offers to
 fetch the matching one. If you decline, or the download fails, it renders with
 whatever pack it does have and shows a mismatch warning rather than refusing to
 render.
 
+### Published packs
+
+Every time darktable reads the manifest it records the identity of each entry:
+its `pack_hash`, or the default table's `lut_hash` for a pack that declares
+none (only `packs/0.3.3`). From then on a pack under `packs/` is used only if
+its identity is on that list. darktable reads the identity back from the
+installed `pack.json`, so the `pack_hash` in the manifest must be exactly the one
+in the pack — `make_manifest.py` copies it from there and recomputes it from the
+pack's contents.
+
+- The list is only ever added to, never cleared. Dropping an entry from the
+  manifest does not take the pack away from anyone who has already seen it, but
+  a fresh install can no longer fetch or use it.
+- The module's built-in looks (presets) are offered only while a published pack
+  is in use.
+- Until darktable has read a manifest at all there is no list, and every
+  installed pack is used as before.
+- A pack copied into `packs/` by hand, for testing one that is not published
+  yet, is used only while the `default_pack` preference names it.
+
+### Preferences
+
 Downloads read files straight out of this repository's tree over HTTPS. **Git
-is not required** — no clone, no submodule, no libgit2. Three preferences
+is not required** — no clone, no submodule, no libgit2. These preferences
 control it, all under `plugins/darkroom/spektrafilm/` in `darktablerc`:
 
 | key | default | meaning |
 | --- | --- | --- |
-| `allow_download` | `false` | downloads are opt-in; nothing reaches the network until you say so |
-| `repository` | `darktable-spektrafilm` | `owner/repo` to read from |
+| `repository` | `darktable-org/darktable-spektrafilm` | `owner/repo` to read from |
 | `ref` | `main` | tag or branch to read at |
+| `default_pack` | empty | `pack_hash` or table hash (8 hex digits) of an *installed* pack that new edits use instead of the manifest's default. Nothing is downloaded for it. It is also the only way to use a pack under `packs/` that no manifest lists |
 
 The default tracks `main`. The manifest and the files it lists are fetched in
 one pass, so a branch moving mid-download cannot install mismatched data — the
@@ -236,12 +263,22 @@ only thing standing between that and a clear error.
 3. Regenerate the manifest and commit:
 
    ```sh
-   ./tools/make_manifest.py          # or pass the repo root explicitly
+   ./tools/make_manifest.py --default 0.3.3   # or pass the repo root explicitly
    ```
 
    With no argument it assumes it is sitting in `<repo>/tools/`, so it works
    from anywhere in the checkout. It also accepts the repo root, `packs/`, or a
    single pack directory.
+
+   `--default` has to be passed on every run: without it the newest pack becomes
+   the default, which is what every fresh edit everywhere then gets. The script
+   says so when the default changes from the previous manifest, and warns when a
+   previously published pack is no longer listed.
+
+   Never edit a file inside a pack after exporting it. `pack_hash` covers the
+   profiles and `pack.json`, and a changed file under the old hash would reach
+   nobody who already has that pack. `make_manifest.py` recomputes the hash and
+   refuses such a pack; re-export it instead, which makes it a new pack.
 
 4. Note the export in `CHANGELOG.txt`, which is where the license asks changes
    be recorded.
@@ -273,11 +310,14 @@ the exporter changes.
 `make_manifest.py` derives everything from the files themselves — hand-editing
 the manifest makes it drift from the pack, and the module's failure mode for
 that is a checksum error with no explanation. It also enforces the same limits
-the module does (path shape, file count, size caps), refuses two packs with the same `pack_hash`, refuses two
-*unidentified* packs carrying one table (nothing could tell them apart),
-refuses a pack that declares no `pack_hash` at all unless it predates the
-field, and checks each LUT's payload length against its own header. That last one matters: a truncated LUT passes the module's cheap header
-check and only shows up later as a wrong render.
+the module does (path shape, file count, size caps, the supported `pack_format`
+range, at most 8 tables per pack, a `profiles/` directory), recomputes each
+`pack_hash` from the pack's contents and refuses one that no longer matches,
+refuses two packs with the same `pack_hash` or that darktable would record as
+the same published identity, refuses two *unidentified* packs carrying one
+table (nothing could tell them apart), and checks each LUT's payload length
+against its own header. That last one matters: a truncated LUT passes the
+module's cheap header check and only shows up later as a wrong render.
 
 ## Licensing
 
