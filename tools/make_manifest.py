@@ -35,7 +35,18 @@ Usage:
     ./make_manifest.py /path/to/repo --default 0.3.3 # pick the default pack
 
 The pack a fresh edit gets is the one flagged "default". Every other pack is
-only ever fetched when an edit explicitly asks for its lut_hash.
+only ever fetched when an edit explicitly asks for it, by its pack_hash or by
+the lut_hash of one of its tables.
+
+Being listed here is also what PUBLISHES a pack. darktable records the
+identity of every entry it reads -- the pack_hash, or the default table's
+lut_hash for a pack that declares none -- and from then on uses a downloaded
+pack only if its identity is on that list or default_pack names it; the
+built-in looks are only offered on a published pack. It reads that identity
+back from the installed pack.json, so the pack_hash published here has to be
+the one pack.json carries AND the one its contents hash to (see
+check_pack_hash). The list is never cleared, so dropping an entry does not
+unpublish it for anyone who has seen it, but nobody new can fetch it.
 """
 
 import argparse
@@ -53,6 +64,17 @@ MAX_FILES = 512
 MAX_FILE_BYTES = 64 * 1024 * 1024
 MAX_TOTAL_BYTES = 256 * 1024 * 1024
 RELPATH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+# SF_PACK_FORMAT_MIN / SF_PACK_FORMAT_MAX in src/common/spektra_sim.h. The
+# module skips an entry outside these, so publishing one only hides it.
+PACK_FORMAT_MIN = 2
+PACK_FORMAT_MAX = 3
+# SF_MAX_TABLES, and the identifier / lut_id buffers of sf_table_t, in
+# src/common/spektra_sim.[ch]. The loader stops reading tables at the cap
+# without saying so, and refuses a header id that does not fit.
+MAX_TABLES = 8
+MAX_IDENTIFIER = 63
+MAX_LUT_ID = 255
+HASH_RE = re.compile(r"^[0-9a-f]{8}$")
 
 
 def valid_relpath(p):
@@ -97,7 +119,18 @@ def read_lut_header(path):
         (dtype,) = struct.unpack("<i", f.read(4))
         (lut_hash,) = struct.unpack("<I", f.read(4))
         (id_len,) = struct.unpack("<i", f.read(4))
+        if not 0 <= id_len <= MAX_LUT_ID:
+            raise ValueError(f"{path}: header id is {id_len} bytes, the module "
+                             f"reads at most {MAX_LUT_ID}")
         lut_id = f.read(id_len).decode("utf-8")
+
+    if dtype not in (0, 1):
+        raise ValueError(f"{path}: dtype {dtype}, the module reads 0 (float32) "
+                         f"or 1 (float16)")
+    # 0 is what every reader takes for "no table", so an edit could never ask
+    # for this one
+    if not lut_hash:
+        raise ValueError(f"{path}: table hash is 0")
 
     # Catch a truncated LUT here rather than after it has been published: the
     # module's cheap header peek would happily accept it, so a short file only
@@ -139,6 +172,9 @@ def read_tables(packdir, meta_json, pack_format):
         fname = t.get("file", "")
         if not ident:
             raise ValueError(f"{packdir}: spectral_upsampling entry has no identifier")
+        if len(ident) > MAX_IDENTIFIER:
+            raise ValueError(f"{packdir}: table identifier {ident!r} is longer "
+                             f"than the module's {MAX_IDENTIFIER} characters")
         if kind not in ("irradiance", "reflectance"):
             raise ValueError(f"{packdir}: table {ident!r} has kind {kind!r}, "
                              f"expected 'irradiance' or 'reflectance'")
@@ -163,11 +199,62 @@ def read_tables(packdir, meta_json, pack_format):
         seen_file.add(fname)
         tables.append(t)
 
+    if len(tables) > MAX_TABLES:
+        raise ValueError(f"{packdir}: {len(tables)} tables, the module reads only "
+                         f"the first {MAX_TABLES}")
+
     defaults = [t for t in tables if t.get("default")]
     if len(defaults) != 1:
         raise ValueError(f"{packdir}: {len(defaults)} tables flagged default, "
                          f"expected exactly one -- it is what a fresh edit gets")
     return tables
+
+
+def _fnv1a(data):
+    """The exporter's hash (spektrafilm_export_data.py), for check_pack_hash."""
+    h = 2166136261
+    for b in data:
+        h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+    return h
+
+
+def check_pack_hash(packdir, meta, meta_json, profiles):
+    """pack.json's pack_hash, lowercased, after checking it is still the hash of
+    the pack's contents. None for a pack that declares none.
+
+    pack_hash is the pack's identity to darktable: the edits that name it, the
+    directory a download lands in and, since darktable#23253, the published
+    list. A file edited in place after export -- a profile fixed by hand, a
+    constant corrected in pack.json -- leaves the old hash standing over new
+    contents, and darktable then cannot tell the revised pack from the one
+    users already have: an installed copy is never refetched, and an edit
+    recording that hash renders differently depending on which copy a machine
+    holds. Recomputed here exactly as spektrafilm_export_data.py computes it,
+    which its comment promises is possible from the directory alone."""
+    ph = meta_json.get("pack_hash")
+    if ph is None:
+        return None
+    if not isinstance(ph, str) or not HASH_RE.match(ph.lower()) or int(ph, 16) == 0:
+        raise ValueError(f"{meta}: pack_hash {ph!r} is not 8 nonzero hex digits")
+
+    ident = ["pack_format=%d" % meta_json["pack_format"],
+             "spektrafilm_version=%s" % meta_json.get("spektrafilm_version", ""),
+             "constants=" + json.dumps(
+                 {k: v for k, v in meta_json.items()
+                  if k not in ("spectral_upsampling", "pack_hash")},
+                 sort_keys=True, separators=(",", ":"))]
+    for t in meta_json.get("spectral_upsampling") or []:
+        ident.append("table=%s:%s:%s" % (t["identifier"], t["kind"], t["file"]))
+    for rel in profiles:
+        with open(os.path.join(packdir, rel), "rb") as f:
+            ident.append("profile=%s:%08x" % (os.path.basename(rel), _fnv1a(f.read())))
+    got = "%08x" % _fnv1a("\n".join(ident).encode())
+    if got != ph.lower():
+        raise ValueError(
+            f"{meta}: pack_hash {ph} but the pack's contents hash to {got} -- a "
+            f"file was changed after export. Re-export the pack (it then becomes "
+            f"a new pack), or restore the files that were edited")
+    return ph.lower()
 
 
 def build_pack_entry(repo, packdir, make_default):
@@ -188,6 +275,10 @@ def build_pack_entry(repo, packdir, make_default):
     if "pack_format" not in meta_json:
         raise ValueError(f"{meta}: no pack_format, re-export this pack")
     pack_format = int(meta_json["pack_format"])
+    if not PACK_FORMAT_MIN <= pack_format <= PACK_FORMAT_MAX:
+        raise ValueError(f"{meta}: pack_format {pack_format}, darktable reads "
+                         f"{PACK_FORMAT_MIN}..{PACK_FORMAT_MAX} -- move these "
+                         f"bounds only together with SF_PACK_FORMAT_MAX")
 
     decl = read_tables(packdir, meta_json, pack_format)
 
@@ -222,16 +313,29 @@ def build_pack_entry(repo, packdir, make_default):
         }
         if t["kind"] == "reflectance":
             row["scene_illuminant"] = t["scene_illuminant"]
+        # an edit records a table by hash, so one pack cannot carry two
+        # tables that hash alike -- whichever came first would always win
+        for prev in tables:
+            if prev["lut_hash"] == row["lut_hash"]:
+                raise ValueError(f"{packdir}: tables {prev['identifier']!r} and "
+                                 f"{row['identifier']!r} both hash to {row['lut_hash']}")
         tables.append(row)
         if t.get("default"):
             default_table = row
 
-    paths = ["pack.json"] + [t["file"] for t in tables]
+    # darktable will not use a directory without profiles/ as a pack at all
+    # (_peek_lut() in spektra_fetch.c): it is a table with no film to apply it
+    # to, which is also what a half-finished download looks like
     profdir = os.path.join(packdir, "profiles")
-    if os.path.isdir(profdir):
-        paths += sorted(
-            "profiles/" + n for n in os.listdir(profdir) if n.endswith(".json")
-        )
+    profiles = (sorted("profiles/" + n for n in os.listdir(profdir)
+                       if n.endswith(".json"))
+                if os.path.isdir(profdir) else [])
+    if not profiles:
+        raise ValueError(f"{packdir}: no profiles/*.json, darktable would not "
+                         f"use this pack")
+    pack_hash = check_pack_hash(packdir, meta, meta_json, profiles)
+
+    paths = ["pack.json"] + [t["file"] for t in tables] + profiles
 
     files, total = [], 0
     for rel in paths:
@@ -263,7 +367,7 @@ def build_pack_entry(repo, packdir, make_default):
     entry = {
         "lut_id": default_table["lut_id"],
         "lut_hash": default_table["lut_hash"],
-        **({"pack_hash": meta_json["pack_hash"]} if meta_json.get("pack_hash") else {}),
+        **({"pack_hash": pack_hash} if pack_hash else {}),
         "pack_format": pack_format,
         "spektrafilm_version": meta_json.get("spektrafilm_version", ""),
         "base": rel_base,
@@ -332,6 +436,29 @@ def find_packs_dir(given):
     )
 
 
+def compare_with_previous(out, published, default_name):
+    """Say what regenerating changes that is easy to change by accident: a
+    published pack dropping out, and the default moving -- which is what every
+    fresh edit everywhere gets, and which --default has to be passed again on
+    every run to keep."""
+    try:
+        with open(out) as f:
+            old = json.load(f).get("packs", [])
+    except (OSError, ValueError):
+        return
+    for p in old:
+        ident = p.get("pack_hash") or p.get("lut_hash")
+        if ident and ident not in published:
+            print(f"warning: {p.get('base', '?')} ({ident}) was published and is no "
+                  f"longer listed -- nobody new can fetch it, so edits that "
+                  f"recorded it stop being reproducible on a fresh install")
+    was = [p.get("base", "?") for p in old if p.get("default")]
+    now = "packs/" + default_name
+    if was and was[0] != now:
+        print(f"note: the default pack changes from {was[0]} to {now}; pass "
+              f"--default {os.path.basename(was[0])} to keep it")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
@@ -377,7 +504,7 @@ def main():
     if default_name not in names:
         sys.exit(f"--default {default_name}: no such pack (have: {', '.join(names)})")
 
-    packs, seen = [], {}
+    packs, seen, published = [], {}, {}
     for name in names:
         entry, total = build_pack_entry(
             repo, os.path.join(packsdir, name), name == default_name
@@ -395,7 +522,7 @@ def main():
         ph = entry.get("pack_hash", "")
         if ph:
             if ph in seen:
-                sys.exit(f"{name} and {seen[ph]} are the same pack ({ph}) -- publish one")
+                sys.exit(f"error: {name} and {seen[ph]} are the same pack ({ph}) -- publish one")
             seen[ph] = name
         else:
             # A pack published before pack_hash existed cannot gain one: its
@@ -414,10 +541,20 @@ def main():
                       if "tables" in entry else [entry["lut_hash"]]):
                 k = "table:" + h
                 if k in seen:
-                    sys.exit(f"{name} and {seen[k]} both carry table {h} and neither "
+                    sys.exit(f"error: {name} and {seen[k]} both carry table {h} and neither "
                              f"declares a pack_hash -- an edit could not tell them "
                              f"apart; publish one")
                 seen[k] = name
+        # The published list darktable keeps holds one hash per pack -- the
+        # pack_hash, or the table hash of a pack without one -- with nothing
+        # saying which kind it is. Two packs mapping to one value there would
+        # publish each other.
+        ident = entry.get("pack_hash") or entry["lut_hash"]
+        if ident in published:
+            sys.exit(f"error: {name} and {published[ident]} would both be published "
+                     f"as {ident} -- darktable could not tell them apart")
+        published[ident] = name
+
         packs.append(entry)
         print(
             f"{name:<12} format {entry['pack_format']}  "
@@ -434,6 +571,7 @@ def main():
             print(f"{'':<12}   no pack_hash: edits resolve to it by table")
 
     out = args.output or os.path.join(repo, "manifest.json")
+    compare_with_previous(out, published, default_name)
     with open(out, "w") as f:
         json.dump({"format": 1, "packs": packs}, f, indent=2)
         f.write("\n")
@@ -441,4 +579,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ValueError as e:
+        sys.exit(f"error: {e}")
